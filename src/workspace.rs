@@ -64,6 +64,9 @@ const TAB_SWITCH: Duration = Duration::from_millis(180);
 const TAB_SLIDE: f32 = 28.0;
 const MODAL_SPRING: SpringConfig = SpringConfig::new(1600.0, 80.0, 1.0);
 const MODAL_EXIT: Duration = Duration::from_millis(200);
+const POPUP_SPRING: SpringConfig = SpringConfig::new(2500.0, 100.0, 1.0);
+const POPUP_EXIT: Duration = Duration::from_millis(150);
+const POPUP_SLIDE: f32 = 8.0;
 
 type Pane = Entity<TerminalView>;
 
@@ -137,6 +140,12 @@ enum ExitingModal {
     Settings(Entity<SettingsModal>),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Popup {
+    Profiles,
+    Tab(usize, Point<Pixels>),
+}
+
 #[derive(Clone, Copy, Default)]
 struct TabSwitch {
     seq: usize,
@@ -151,6 +160,9 @@ pub struct Workspace {
     tab_switch: TabSwitch,
     modal_seq: usize,
     exiting: Option<(usize, ExitingModal)>,
+    popup_seq: usize,
+    popup: Option<Popup>,
+    popup_exiting: Option<(usize, Popup)>,
     next_id: usize,
     menu_open: bool,
     menu_closed_at: Option<std::time::Instant>,
@@ -179,6 +191,9 @@ impl Workspace {
             tab_switch: TabSwitch::default(),
             modal_seq: 0,
             exiting: None,
+            popup_seq: 0,
+            popup: None,
+            popup_exiting: None,
             next_id: 1,
             menu_open: false,
             menu_closed_at: None,
@@ -456,7 +471,14 @@ impl Workspace {
         }
     }
 
-    fn render_tab_menu(&self, tab_id: usize, position: Point<Pixels>, cx: &mut Context<Self>) -> AnyElement {
+    fn render_tab_menu(
+        &self,
+        tab_id: usize,
+        position: Point<Pixels>,
+        seq: usize,
+        closing: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         type Action = fn(&mut Workspace, usize, &mut Window, &mut Context<Workspace>);
         let keys = |id: &str| shortcuts::label_for(&self.config.shortcuts, id).unwrap_or_default();
         let item = |id: &'static str, label: &'static str, shortcut: String, action: Action, cx: &mut Context<Self>| {
@@ -472,17 +494,17 @@ impl Workspace {
                 .hover(|s| s.bg(rgb(0x3a3a3a)))
                 .child(div().flex_1().whitespace_nowrap().child(label))
                 .child(div().pl_4().text_xs().text_color(rgb(UI_TEXT_DIM)).child(shortcut))
-                .on_click(cx.listener(move |this, _, window, cx| {
+                .when(!closing, |d| d.on_click(cx.listener(move |this, _, window, cx| {
                     this.tab_menu = None;
                     action(this, tab_id, window, cx);
                     cx.notify();
-                }))
+                })))
         };
         let separator = || div().my_1().h(px(1.)).bg(rgb(UI_BORDER));
 
         let menu = div()
             .id("tab-menu")
-            .occlude()
+            .when(!closing, |d| d.occlude())
             .min_w(px(230.))
             .p_1()
             .rounded(px(8.))
@@ -492,10 +514,12 @@ impl Workspace {
             .shadow_lg()
             .text_sm()
             .text_color(rgb(UI_TEXT))
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.tab_menu = None;
-                cx.notify();
-            }))
+            .when(!closing, |d| {
+                d.on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.tab_menu = None;
+                    cx.notify();
+                }))
+            })
             .child(item("tab-menu-rename", "Renomear guia", keys("rename-tab"), |this, id, window, cx| this.start_rename(id, window, cx), cx))
             .child(item("tab-menu-duplicate", "Duplicar guia", keys("duplicate-tab"), |this, id, window, cx| this.duplicate_tab(id, window, cx), cx))
             .child(separator())
@@ -507,7 +531,7 @@ impl Workspace {
                     this.close_tab(index, window, cx);
                 }
             }, cx));
-        deferred(anchored().position(position).snap_to_window_with_margin(px(8.)).child(menu))
+        deferred(anchored().position(position).snap_to_window_with_margin(px(8.)).child(popup_layer(seq, closing, menu)))
             .priority(1)
             .into_any_element()
     }
@@ -528,7 +552,45 @@ impl Workspace {
             .take()
             .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(300));
         self.menu_open = !self.menu_open && !just_closed;
+        self.tab_menu = None;
         cx.notify();
+    }
+
+    fn track_popup(&mut self, cx: &mut Context<Self>) {
+        let current = if self.menu_open {
+            Some(Popup::Profiles)
+        } else {
+            self.tab_menu.map(|(id, position)| Popup::Tab(id, position))
+        };
+        if current == self.popup {
+            return;
+        }
+        if let Some(closed) = self.popup.take() {
+            let seq = self.popup_seq;
+            self.popup_exiting = Some((seq, closed));
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(POPUP_EXIT).await;
+                this.update(cx, |this, cx| {
+                    if this.popup_exiting.is_some_and(|(s, _)| s == seq) {
+                        this.popup_exiting = None;
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
+        if current.is_some() {
+            self.popup_seq += 1;
+            self.popup_exiting = None;
+        }
+        self.popup = current;
+    }
+
+    fn visible_popup(&self) -> Option<(usize, Popup, bool)> {
+        self.popup
+            .map(|popup| (self.popup_seq, popup, false))
+            .or(self.popup_exiting.map(|(seq, popup)| (seq, popup, true)))
     }
 
     fn profile_by_index(&self, index: usize) -> Option<Profile> {
@@ -743,11 +805,11 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn render_profile_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_profile_menu(&self, seq: usize, closing: bool, cx: &mut Context<Self>) -> AnyElement {
         let mut menu = div()
             .id("profile-menu")
             .debug_selector(|| "profile-menu".into())
-            .occlude()
+            .when(!closing, |d| d.occlude())
             .mt_1()
             .min_w(px(300.))
             .max_h(px(520.))
@@ -760,25 +822,27 @@ impl Workspace {
             .shadow_lg()
             .text_sm()
             .text_color(rgb(UI_TEXT))
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.menu_open = false;
-                this.menu_closed_at = Some(std::time::Instant::now());
-                cx.notify();
-            }));
+            .when(!closing, |d| {
+                d.on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.menu_open = false;
+                    this.menu_closed_at = Some(std::time::Instant::now());
+                    cx.notify();
+                }))
+            });
 
         let keys = |id: &str| shortcuts::label_for(&self.config.shortcuts, id);
         for (i, profile) in self.config.profiles.iter().enumerate() {
             let shortcut = keys(&format!("profile-{}", i + 1));
             menu = menu.child(
                 menu_item(("profile", i), profile.icon(), badge_color(&profile.kind), &profile.name, shortcut)
-                    .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                    .when(!closing, |d| d.on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                         let Some(profile) = this.profile_by_index(i) else { return };
                         if event.modifiers().alt {
                             this.split(Some(profile), None, window, cx);
                         } else {
                             this.open_profile(profile, window, cx);
                         }
-                    })),
+                    }))),
             );
         }
         menu = menu
@@ -786,25 +850,29 @@ impl Workspace {
             .child(div().my_1().h(px(1.)).bg(rgb(UI_BORDER)))
             .child(
                 menu_item("split-right", "◫", rgb(UI_TEXT_DIM).into(), "Dividir à direita", keys("split-right"))
-                    .on_click(cx.listener(|this, _, window, cx| this.split(None, Some(Axis::Horizontal), window, cx))),
+                    .when(!closing, |d| d.on_click(cx.listener(|this, _, window, cx| this.split(None, Some(Axis::Horizontal), window, cx)))),
             )
             .child(
                 menu_item("split-down", "⊟", rgb(UI_TEXT_DIM).into(), "Dividir abaixo", keys("split-down"))
-                    .on_click(cx.listener(|this, _, window, cx| this.split(None, Some(Axis::Vertical), window, cx))),
+                    .when(!closing, |d| d.on_click(cx.listener(|this, _, window, cx| this.split(None, Some(Axis::Vertical), window, cx)))),
             )
             .child(div().my_1().h(px(1.)).bg(rgb(UI_BORDER)))
             .child(
                 menu_item("quick-ssh", "SSH", hsla(UI_ACCENT), "Conexão SSH rápida…", keys("quick-connect"))
-                    .on_click(cx.listener(|this, _, window, cx| this.open_quick_connect(window, cx))),
+                    .when(!closing, |d| d.on_click(cx.listener(|this, _, window, cx| this.open_quick_connect(window, cx)))),
             )
             .child(
                 menu_item("settings", "⚙", hsla(UI_TEXT_DIM), "Configurações", keys("open-settings"))
-                    .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
+                    .when(!closing, |d| d.on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx)))),
             );
-        menu.into_any_element()
+        popup_layer(seq, closing, menu)
     }
 
     fn render_new_tab_group(&self, cx: &mut Context<Self>) -> AnyElement {
+        let menu = match self.visible_popup() {
+            Some((seq, Popup::Profiles, closing)) => Some(self.render_profile_menu(seq, closing, cx)),
+            _ => None,
+        };
         let part = |id: &'static str, width: f32| {
             div()
                 .id(id)
@@ -854,13 +922,14 @@ impl Workspace {
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(cx))),
                     ),
             )
-            .when(self.menu_open, |d| {
-                d.relative().child(
-                    div().absolute().left_0().top(px(28.)).child(
-                        deferred(anchored().snap_to_window_with_margin(px(8.)).child(self.render_profile_menu(cx))).priority(1),
-                    ),
-                )
-            })
+            .relative()
+            .children(menu.map(|menu| {
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(28.))
+                    .child(deferred(anchored().snap_to_window_with_margin(px(8.)).child(menu)).priority(1))
+            }))
             .into_any_element()
     }
 
@@ -1021,6 +1090,19 @@ impl Workspace {
         let dialog = div().flex().size_full().items_center().justify_center().child(modal.clone());
         modal_layer("settings-layer", seq, closing, div().id("settings-backdrop"), dialog)
     }
+}
+
+fn popup_layer(seq: usize, closing: bool, menu: gpui::Stateful<gpui::Div>) -> AnyElement {
+    let spring = SpringAnimation::new(POPUP_SPRING)
+        .to(if closing { 0.0 } else { 1.0 })
+        .from(0.0)
+        .with_epsilon(0.01);
+    menu.relative()
+        .with_spring(("popup", seq), spring, |menu, v: f32| {
+            let v = v.clamp(0., 1.);
+            menu.opacity(v).top(px(-POPUP_SLIDE * (1. - v)))
+        })
+        .into_any_element()
 }
 
 fn modal_layer(
@@ -1206,6 +1288,7 @@ fn resize_handles(window: &Window) -> Vec<AnyElement> {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.track_popup(cx);
         if let Some(tab) = self.tabs.get(self.active) {
             let title = tab.title(cx);
             window.set_window_title(&format!("{title} — Holtz Terminal"));
@@ -1235,7 +1318,10 @@ impl Render for Workspace {
             (None, Some((seq, ExitingModal::Settings(modal)))) => Some(self.render_settings(modal, *seq, true)),
             _ => None,
         };
-        let tab_menu = self.tab_menu.map(|(id, position)| self.render_tab_menu(id, position, cx));
+        let tab_menu = match self.visible_popup() {
+            Some((seq, Popup::Tab(id, position), closing)) => Some(self.render_tab_menu(id, position, seq, closing, cx)),
+            _ => None,
+        };
 
         div()
             .id("workspace")
@@ -1480,6 +1566,37 @@ mod tests {
         assert_eq!(names(&ws, cx), ["a", "b"]);
     }
 
+    fn settle(cx: &mut VisualTestContext) {
+        cx.executor().advance_clock(Duration::from_millis(400));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn popup_exit_animation(cx: &mut TestAppContext) {
+        let (ws, cx) = open(cx);
+        cx.simulate_keystrokes("ctrl-shift-space");
+        settle(cx);
+        let item = cx.debug_bounds("profile-menu").unwrap().origin + point(px(60.), px(20.));
+        cx.simulate_click(item, Modifiers::default());
+        assert_eq!(names(&ws, cx).len(), 2);
+        assert!(ws.read_with(cx, |ws, _| ws.popup.is_none() && ws.popup_exiting.is_some()));
+        cx.simulate_click(item, Modifiers::default());
+        assert_eq!(names(&ws, cx).len(), 2);
+        settle(cx);
+        assert!(ws.read_with(cx, |ws, _| ws.popup_exiting.is_none()));
+        assert!(cx.debug_bounds("profile-menu").is_none());
+
+        cx.simulate_keystrokes("ctrl-shift-space escape ctrl-shift-space");
+        settle(cx);
+        assert!(ws.read_with(cx, |ws, _| ws.popup == Some(Popup::Profiles)));
+
+        let tab = cx.debug_bounds("tab-0").unwrap().center();
+        cx.simulate_mouse_down(tab, MouseButton::Right, Modifiers::default());
+        assert!(ws.read_with(cx, |ws, _| matches!(ws.popup, Some(Popup::Tab(..)))));
+        assert!(ws.read_with(cx, |ws, _| ws.popup_exiting.is_none()));
+    }
+
     #[gpui::test]
     fn escape_closes_tab_menu(cx: &mut TestAppContext) {
         let (ws, cx) = open(cx);
@@ -1503,7 +1620,11 @@ mod tests {
         let chevron = cx.debug_bounds("profiles").unwrap().center();
         cx.simulate_click(chevron, Modifiers::default());
         assert!(ws.read_with(cx, |ws, _| ws.menu_open));
+        let start = cx.debug_bounds("profile-menu").unwrap();
+        settle(cx);
         let menu = cx.debug_bounds("profile-menu").unwrap();
+        assert!(menu.top() > start.top());
+        assert_eq!(menu.size, start.size);
         let group = cx.debug_bounds("new-tab").unwrap();
         assert!(menu.top() >= group.bottom(), "o menu cobre os botões: {menu:?} {group:?}");
         assert!(menu.top() < group.bottom() + px(12.));
