@@ -2,12 +2,13 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, Keystroke,
+    AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, Keystroke,
     MouseButton, Subscription, Window, div, prelude::*, px, relative, rgb,
 };
 
 use crate::config::{Config, Profile, ProfileKind, Theme, color_schemes, config_path, parse_hex};
 use crate::shortcuts::{self, Overrides};
+use crate::ssh_keys::{self, KeyType, SshKey};
 use crate::text_field::{TextField, TextFieldEvent};
 use crate::ui::*;
 
@@ -15,14 +16,22 @@ pub enum SettingsEvent {
     Saved(Box<Config>),
     Closed,
     OpenJson,
+    Run(Box<Profile>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
     Appearance,
     Profiles,
+    Keys,
     Shortcuts,
     General,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyView {
+    New,
+    Selected(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -130,6 +139,7 @@ impl ProfileDraft {
             env: self.env.clone(),
             kind,
             detected: false,
+            remote_command: None,
         })
     }
 }
@@ -206,6 +216,14 @@ pub struct SettingsModal {
     detected: Vec<Profile>,
     selected: Selected,
     fields: ProfileFields,
+    keys_dir: PathBuf,
+    keys: Vec<SshKey>,
+    key_view: KeyView,
+    key_type: KeyType,
+    key_name: Entity<TextField>,
+    key_comment: Entity<TextField>,
+    key_target: Entity<TextField>,
+    confirm_delete: bool,
     shortcuts: Overrides,
     recording: Option<(String, Subscription)>,
     notice: Option<String>,
@@ -252,6 +270,20 @@ impl SettingsModal {
             extra_args: field("ex.: -o ServerAliveInterval=30", String::new(), cx),
         };
 
+        let key_name = cx.new(|cx| TextField::new("id_ed25519", cx));
+        let key_comment = cx.new(|cx| TextField::new("ex.: notebook de casa", cx));
+        let key_target = cx.new(|cx| TextField::new("usuario@host:porta", cx));
+        for (entity, submit) in [
+            (&key_name, Self::generate_key as fn(&mut Self, &mut Context<Self>)),
+            (&key_comment, Self::generate_key),
+            (&key_target, Self::install_key),
+        ] {
+            subscriptions.push(cx.subscribe(entity, move |this: &mut Self, _, event, cx| match event {
+                TextFieldEvent::Submit(_) => submit(this, cx),
+                TextFieldEvent::Cancel => cx.emit(SettingsEvent::Closed),
+            }));
+        }
+
         let profiles: Vec<ProfileDraft> = config
             .profiles
             .iter()
@@ -274,6 +306,14 @@ impl SettingsModal {
             detected,
             selected: Selected::User(0),
             fields,
+            keys_dir: ssh_keys::default_dir(),
+            keys: vec![],
+            key_view: KeyView::New,
+            key_type: KeyType::Ed25519,
+            key_name,
+            key_comment,
+            key_target,
+            confirm_delete: false,
             shortcuts: config.shortcuts.clone(),
             recording: None,
             notice: None,
@@ -282,6 +322,7 @@ impl SettingsModal {
             _subscriptions: subscriptions,
         };
         this.load_selected(cx);
+        this.refresh_keys(cx);
         this
     }
 
@@ -361,6 +402,18 @@ impl SettingsModal {
         d.identity = Self::read(&f.identity, cx);
         d.extra_args = Self::read(&f.extra_args, cx);
         Some(d)
+    }
+
+    #[cfg(test)]
+    pub fn use_keys_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        self.keys_dir = dir;
+        self.refresh_keys(cx);
+        self.generate_key(cx);
+    }
+
+    #[cfg(test)]
+    pub fn status(&self) -> (Vec<String>, Option<String>) {
+        (self.keys.iter().map(|k| k.name.clone()).collect(), self.notice.clone())
     }
 
     fn add_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -589,6 +642,316 @@ impl SettingsModal {
             .into_any_element()
     }
 
+    fn refresh_keys(&mut self, cx: &mut Context<Self>) {
+        let previous: Vec<String> = self.keys.iter().map(|k| k.name.clone()).collect();
+        let selected = match self.key_view {
+            KeyView::Selected(i) => previous.get(i).cloned(),
+            KeyView::New => None,
+        };
+        self.keys = ssh_keys::list(&self.keys_dir);
+        let created = self.keys.iter().position(|k| !previous.contains(&k.name));
+        let kept = self.keys.iter().position(|k| Some(&k.name) == selected.as_ref());
+        self.key_view = match kept.or(created) {
+            Some(i) => KeyView::Selected(i),
+            None => KeyView::New,
+        };
+        if kept.is_none() && created.is_some() {
+            Self::write(&self.key_name, "", cx);
+            Self::write(&self.key_comment, "", cx);
+        }
+        self.confirm_delete = false;
+        cx.notify();
+    }
+
+    pub fn command_finished(&mut self, name: &str, success: bool, cx: &mut Context<Self>) {
+        self.refresh_keys(cx);
+        self.error = None;
+        self.notice = success.then(|| format!("{name}: concluído."));
+    }
+
+    fn show_key(&mut self, view: KeyView, cx: &mut Context<Self>) {
+        self.key_view = view;
+        self.confirm_delete = false;
+        self.notice = None;
+        self.error = None;
+        cx.notify();
+    }
+
+    fn selected_key(&self) -> Option<&SshKey> {
+        match self.key_view {
+            KeyView::Selected(i) => self.keys.get(i),
+            KeyView::New => None,
+        }
+    }
+
+    fn run(&mut self, profile: Result<Profile, String>, cx: &mut Context<Self>) {
+        self.notice = None;
+        match profile {
+            Ok(profile) => {
+                self.error = None;
+                self.commit_selected(cx);
+                cx.emit(SettingsEvent::Run(Box::new(profile)));
+            }
+            Err(msg) => self.error = Some(msg),
+        }
+        cx.notify();
+    }
+
+    fn generate_key(&mut self, cx: &mut Context<Self>) {
+        let typed = Self::read(&self.key_name, cx);
+        let name = match (typed.trim(), self.key_type) {
+            ("", KeyType::Ed25519) => "id_ed25519",
+            ("", KeyType::Rsa4096) => "id_rsa",
+            (name, _) => name,
+        };
+        let comment = Self::read(&self.key_comment, cx);
+        let profile = ssh_keys::generate(&self.keys_dir, name, &comment, self.key_type);
+        self.run(profile, cx);
+    }
+
+    fn install_key(&mut self, cx: &mut Context<Self>) {
+        let target = Self::read(&self.key_target, cx);
+        if let Some(profile) = self.selected_key().map(|key| key.install_on(&target)) {
+            self.run(profile, cx);
+        }
+    }
+
+    fn delete_key(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.selected_key().cloned() else { return };
+        if !self.confirm_delete {
+            self.confirm_delete = true;
+            cx.notify();
+            return;
+        }
+        let result = key.delete();
+        self.refresh_keys(cx);
+        match result {
+            Ok(()) => self.notice = Some(format!("Chave \"{}\" excluída.", key.name)),
+            Err(err) => self.error = Some(format!("Não foi possível excluir: {err}")),
+        }
+    }
+
+    fn render_key_choices(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let current = Self::read(&self.fields.identity, cx);
+        let mut chips = div().flex().flex_wrap().gap_1();
+        let mut any = false;
+        for (i, key) in self.keys.iter().enumerate().filter(|(_, k)| k.has_private()) {
+            any = true;
+            let identity = key.identity();
+            let selected = identity == current.trim();
+            chips = chips.child(
+                segment(("identity", i), key.name.clone(), selected).border_1().border_color(rgb(UI_BORDER)).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        let text = if selected { "" } else { identity.as_str() };
+                        Self::write(&this.fields.identity, text, cx);
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+        any.then(|| labeled("Suas chaves", chips).into_any_element())
+    }
+
+    fn render_keys(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut list = div().flex().flex_col().flex_none().gap_1().w(px(210.)).child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .mb_1()
+                .child(div().text_xs().text_color(rgb(UI_TEXT_DIM)).child("SUAS CHAVES"))
+                .child(
+                    button("new-key", "+ Nova", false)
+                        .on_click(cx.listener(|this, _, _, cx| this.show_key(KeyView::New, cx))),
+                ),
+        );
+        if self.keys.is_empty() {
+            list = list.child(hint("Nenhuma chave em ~/.ssh."));
+        }
+        for (i, key) in self.keys.iter().enumerate() {
+            let selected = self.key_view == KeyView::Selected(i);
+            list = list.child(
+                div()
+                    .id(("ssh-key", i))
+                    .flex()
+                    .flex_col()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .when(selected, |d| d.bg(rgb(0x3a3a3a)))
+                    .when(!selected, |d| d.hover(|s| s.bg(rgb(UI_HOVER))))
+                    .child(
+                        div().text_sm().overflow_hidden().whitespace_nowrap().text_ellipsis().child(key.name.clone()),
+                    )
+                    .child(hint(key.kind.clone()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.show_key(KeyView::Selected(i), cx))),
+            );
+        }
+        let detail = match self.selected_key() {
+            Some(key) => self.render_key(key, cx),
+            None => self.render_new_key(cx),
+        };
+        div().flex().gap_5().child(list).child(div().flex_1().min_w_0().child(detail)).into_any_element()
+    }
+
+    fn render_new_key(&self, cx: &mut Context<Self>) -> AnyElement {
+        let types = div()
+            .flex()
+            .gap_1()
+            .p(px(3.))
+            .rounded(px(7.))
+            .bg(rgb(0x1b1b1b))
+            .border_1()
+            .border_color(rgb(UI_BORDER))
+            .children([("Ed25519 (recomendada)", KeyType::Ed25519), ("RSA 4096", KeyType::Rsa4096)].map(
+                |(label, kind)| {
+                    segment(label, label, self.key_type == kind).on_click(cx.listener(move |this, _, _, cx| {
+                        this.key_type = kind;
+                        cx.notify();
+                    }))
+                },
+            ));
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(div().text_base().child("Nova chave"))
+            .child(labeled("Tipo", types))
+            .child(labeled("Nome do arquivo em ~/.ssh", self.key_name.clone()))
+            .child(labeled("Comentário (opcional)", self.key_comment.clone()))
+            .child(hint("O ssh-keygen abre numa guia e pergunta a senha da chave. Depois você volta para cá."))
+            .child(div().flex().child(
+                button("generate-key", "Gerar chave", true).on_click(cx.listener(|this, _, _, cx| this.generate_key(cx))),
+            ))
+            .into_any_element()
+    }
+
+    fn render_key(&self, key: &SshKey, cx: &mut Context<Self>) -> AnyElement {
+        let row = |label: &'static str, value: String| {
+            div()
+                .flex()
+                .gap_3()
+                .text_sm()
+                .child(div().w(px(90.)).flex_none().text_color(rgb(UI_TEXT_DIM)).child(label))
+                .child(div().flex_1().min_w_0().child(value))
+        };
+        let protection = match key.encrypted {
+            Some(true) => "Com senha",
+            Some(false) => "Sem senha",
+            None => "Só a parte pública está aqui",
+        };
+        let public = key.public_line();
+        let mut targets: Vec<String> = Vec::new();
+        for profile in self.profiles.iter().filter_map(|d| d.to_profile().ok()).chain(self.detected.iter().cloned()) {
+            if let ProfileKind::Ssh { host, user, port, .. } = profile.kind {
+                let user = user.map(|u| format!("{u}@")).unwrap_or_default();
+                let port = port.map(|p| format!(":{p}")).unwrap_or_default();
+                let target = format!("{user}{host}{port}");
+                if !targets.contains(&target) {
+                    targets.push(target);
+                }
+            }
+        }
+        let agent = key.add_to_agent();
+        let passphrase = key.change_passphrase();
+        let confirm = self.confirm_delete;
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(div().text_base().child(key.name.clone()))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(row("Tipo", key.kind.clone()))
+                    .when(!key.comment.is_empty(), |d| d.child(row("Comentário", key.comment.clone())))
+                    .child(row("Proteção", protection.into()))
+                    .when(!key.fingerprint.is_empty(), |d| d.child(row("Fingerprint", key.fingerprint.clone()))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .when_some(public.clone(), |d, line| {
+                        d.child(button("copy-public", "Copiar chave pública", true).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(line.clone()));
+                                this.error = None;
+                                this.notice = Some("Chave pública copiada.".into());
+                                cx.notify();
+                            },
+                        )))
+                    })
+                    .when_some(agent, |d, profile| {
+                        d.child(
+                            button("key-agent", "Adicionar ao agente", false)
+                                .on_click(cx.listener(move |this, _, _, cx| this.run(Ok(profile.clone()), cx))),
+                        )
+                    })
+                    .when_some(passphrase, |d, profile| {
+                        let label = if key.encrypted == Some(true) { "Trocar senha" } else { "Definir senha" };
+                        d.child(
+                            button("key-passphrase", label, false)
+                                .on_click(cx.listener(move |this, _, _, cx| this.run(Ok(profile.clone()), cx))),
+                        )
+                    }),
+            )
+            .when(public.is_some(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(labeled(
+                            "Autorizar em um servidor",
+                            div().flex().gap_2().child(div().flex_1().child(self.key_target.clone())).child(
+                                button("install-key", "Enviar", false)
+                                    .on_click(cx.listener(|this, _, _, cx| this.install_key(cx))),
+                            ),
+                        ))
+                        .child(div().flex().flex_wrap().gap_1().children(targets.into_iter().enumerate().map(
+                            |(i, target)| {
+                                segment(("target", i), target.clone(), false)
+                                    .border_1()
+                                    .border_color(rgb(UI_BORDER))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        Self::write(&this.key_target, &target, cx);
+                                        cx.notify();
+                                    }))
+                            },
+                        )))
+                        .child(hint("Conecta ao servidor e acrescenta a chave pública ao authorized_keys (Linux, macOS e BSD).")),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(rgb(UI_BORDER))
+                    .child(
+                        button("delete-key", if confirm { "Excluir de vez" } else { "Excluir chave" }, false)
+                            .text_color(rgb(UI_DANGER))
+                            .on_click(cx.listener(|this, _, _, cx| this.delete_key(cx))),
+                    )
+                    .when(confirm, |d| {
+                        d.child(button("keep-key", "Manter", false).on_click(cx.listener(|this, _, _, cx| {
+                            this.confirm_delete = false;
+                            cx.notify();
+                        })))
+                        .child(hint("Os arquivos são apagados do disco e não dá para recuperar.").flex_1())
+                    }),
+            )
+            .into_any_element()
+    }
+
     fn build_config(&mut self, cx: &mut Context<Self>) -> Result<Config, String> {
         self.commit_selected(cx);
         let num = |field: &Entity<TextField>| Self::read(field, cx).trim().replace(',', ".");
@@ -711,6 +1074,8 @@ impl SettingsModal {
                     this.commit_selected(cx);
                     this.stop_recording();
                     this.notice = None;
+                    this.error = None;
+                    this.confirm_delete = false;
                     this.section = section;
                     cx.notify();
                 }))
@@ -725,6 +1090,7 @@ impl SettingsModal {
             .bg(rgb(UI_PANEL_BG))
             .child(item("nav-appearance", "Aparência", Section::Appearance, cx))
             .child(item("nav-profiles", "Perfis", Section::Profiles, cx))
+            .child(item("nav-keys", "Chaves SSH", Section::Keys, cx))
             .child(item("nav-shortcuts", "Atalhos", Section::Shortcuts, cx))
             .child(item("nav-general", "Geral", Section::General, cx))
             .into_any_element()
@@ -862,6 +1228,7 @@ impl SettingsModal {
                 .gap_3()
                 .child(row().child(labeled("Host", f.host.clone()).flex_1()).child(labeled("Porta", f.port.clone()).w(px(90.))))
                 .child(row().child(labeled("Usuário", f.ssh_user.clone()).flex_1()).child(labeled("Chave privada", f.identity.clone()).flex_1()))
+                .children(self.render_key_choices(cx))
                 .child(labeled("Argumentos extras do ssh", f.extra_args.clone()))
                 .child(hint("Usa o cliente ssh do sistema: senha, chaves, agente e ~/.ssh/config funcionam normalmente.")),
         };
@@ -1034,6 +1401,7 @@ impl Render for SettingsModal {
         let content = match self.section {
             Section::Appearance => self.render_appearance(cx),
             Section::Profiles => self.render_profiles(cx),
+            Section::Keys => self.render_keys(cx),
             Section::Shortcuts => self.render_shortcuts(cx),
             Section::General => self.render_general(cx),
         };
@@ -1272,7 +1640,7 @@ mod tests {
         config.profiles.push(found);
 
         let (modal, cx) = cx.add_window_view(|_, cx| SettingsModal::new(&config, cx));
-        for section in [Section::General, Section::Shortcuts, Section::Appearance, Section::Profiles] {
+        for section in [Section::General, Section::Keys, Section::Shortcuts, Section::Appearance, Section::Profiles] {
             modal.update(cx, |m, cx| { m.section = section; cx.notify(); });
             cx.run_until_parked();
         }
@@ -1312,6 +1680,56 @@ mod tests {
         assert!(err.contains("host"), "{err}");
     }
 
+    #[gpui::test]
+    fn keys_section(cx: &mut gpui::TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let make = |name: &str| {
+            let args = ["-q", "-t", "ed25519", "-N", "", "-f"];
+            assert!(std::process::Command::new("ssh-keygen").args(args).arg(dir.join(name)).status().unwrap().success());
+        };
+        make("casa");
+        let (modal, cx) = cx.add_window_view(|_, cx| SettingsModal::new(&Config::default(), cx));
+        let ran = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink = ran.clone();
+        let _events = cx.update(|_, cx| {
+            cx.subscribe(&modal, move |_, event: &SettingsEvent, _| {
+                if let SettingsEvent::Run(profile) = event {
+                    sink.borrow_mut().push(profile.name.clone());
+                }
+            })
+        });
+        modal.update(cx, |m, cx| {
+            m.keys_dir = dir.clone();
+            m.section = Section::Keys;
+            m.refresh_keys(cx);
+            assert_eq!(m.selected_key().unwrap().name, "casa");
+            m.show_key(KeyView::New, cx);
+            SettingsModal::write(&m.key_name, "a/b", cx);
+            m.generate_key(cx);
+            assert!(m.error.is_some());
+            SettingsModal::write(&m.key_name, "trabalho", cx);
+            m.generate_key(cx);
+            assert!(m.error.is_none());
+        });
+        cx.run_until_parked();
+        assert_eq!(*ran.borrow(), ["Gerar chave: trabalho"]);
+
+        make("trabalho");
+        modal.update(cx, |m, cx| {
+            m.refresh_keys(cx);
+            assert_eq!(m.selected_key().unwrap().name, "trabalho");
+            m.delete_key(cx);
+            assert!(dir.join("trabalho").exists());
+            m.delete_key(cx);
+            assert!(!dir.join("trabalho").exists());
+            assert!(dir.join("casa").exists());
+            m.section = Section::Profiles;
+            m.set_kind(KindTag::Ssh, cx);
+        });
+        cx.run_until_parked();
+    }
+
     #[test]
     fn args_roundtrip() {
         let args = split_args(r#"-o "ProxyJump bastion" -v 'a b' c"#);
@@ -1335,6 +1753,7 @@ mod tests {
                 extra_args: vec!["-o".into(), "ServerAliveInterval=30".into()],
             },
             detected: false,
+            remote_command: None,
         };
         let back = ProfileDraft::from_profile(&profile).to_profile().unwrap();
         assert_eq!(back.kind, profile.kind);

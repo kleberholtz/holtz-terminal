@@ -5,6 +5,7 @@ mod keys;
 mod panes;
 mod settings;
 mod shortcuts;
+mod ssh_keys;
 mod terminal;
 mod text_field;
 mod ui;

@@ -2596,6 +2596,7 @@ version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
+ "base64 0.22.1",
  "dirs 7.0.0",
  "embed-resource",
  "env_logger",
@@ -2605,6 +2606,8 @@ dependencies = [
  "log",
  "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]

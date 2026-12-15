@@ -237,6 +237,10 @@ impl TerminalView {
         }
     }
 
+    pub fn succeeded(&self) -> bool {
+        self.exited && self.exit_code == Some(0)
+    }
+
     pub fn has_exited(&self) -> bool {
         self.exited
     }

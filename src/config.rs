@@ -40,6 +40,7 @@ impl Default for Config {
                     args: vec![],
                 },
                 detected: false,
+                remote_command: None,
             }],
         }
     }
@@ -70,6 +71,8 @@ pub struct Profile {
     pub kind: ProfileKind,
     #[serde(skip)]
     pub detected: bool,
+    #[serde(skip)]
+    pub remote_command: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -132,6 +135,7 @@ impl Profile {
                 extra_args: vec![],
             },
             detected: false,
+            remote_command: None,
         })
     }
 
@@ -180,6 +184,7 @@ impl Profile {
                     Some(u) => format!("{u}@{host}"),
                     None => host.clone(),
                 });
+                args.extend(self.remote_command.clone());
                 Some((ssh_program(), args))
             }
         }
@@ -423,6 +428,7 @@ fn detect_wsl_distros() -> Vec<Profile> {
                 user: None,
             },
             detected: true,
+            remote_command: None,
         })
         .collect()
 }
@@ -463,6 +469,7 @@ fn detect_ssh_hosts() -> Vec<Profile> {
                 extra_args: vec![],
             },
             detected: true,
+            remote_command: None,
         })
         .collect()
 }

@@ -14,6 +14,7 @@
 - **Guias:** reordene arrastando; renomeie, duplique e divida com o botão direito.
 - **Painéis divididos:** lado a lado ou empilhados, com redimensionamento e zoom.
 - **SSH:** usa o `ssh` do sistema, com suas chaves, agente e `~/.ssh/config`. Cada host vira um perfil.
+- **Chaves SSH:** gere, copie, proteja com senha e autorize suas chaves nos servidores.
 - **WSL:** as distros instaladas aparecem sozinhas no menu.
 - **Configurações na interface:** fonte, 6 esquemas de cores, perfis e todos os atalhos.
 - **Emulação completa:** truecolor, mouse (vim, tmux, htop), seleção, histórico e colagem segura.

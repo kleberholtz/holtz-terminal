@@ -153,6 +153,12 @@ struct TabSwitch {
     from: f32,
 }
 
+struct ParkedSettings {
+    modal: Entity<SettingsModal>,
+    subscription: Subscription,
+    pane: Pane,
+}
+
 pub struct Workspace {
     config: Config,
     tabs: Vec<Tab>,
@@ -170,6 +176,7 @@ pub struct Workspace {
     renaming: Option<Renaming>,
     quick_connect: Option<(Entity<TextField>, Subscription)>,
     settings: Option<(Entity<SettingsModal>, Subscription)>,
+    parked_settings: Option<ParkedSettings>,
     pane_subscriptions: HashMap<EntityId, Vec<Subscription>>,
     focus_handle: FocusHandle,
     terminal_bg: Hsla,
@@ -201,6 +208,7 @@ impl Workspace {
             renaming: None,
             quick_connect: None,
             settings: None,
+            parked_settings: None,
             pane_subscriptions: HashMap::new(),
             focus_handle: cx.focus_handle(),
             terminal_bg,
@@ -299,6 +307,7 @@ impl Workspace {
         if index == self.active {
             self.focus_active_pane(window, cx);
         }
+        self.resume_settings(window, cx);
         cx.notify();
     }
 
@@ -388,6 +397,7 @@ impl Workspace {
             self.active = self.active.saturating_sub(1);
         }
         self.activate(self.active, window, cx);
+        self.resume_settings(window, cx);
     }
 
     fn tab_index(&self, tab_id: usize) -> Option<usize> {
@@ -659,6 +669,9 @@ impl Workspace {
             window.focus(&modal.focus_handle(cx), cx);
             return;
         }
+        if self.restore_settings(window, cx) {
+            return;
+        }
         let config = self.config.clone();
         let modal = cx.new(|cx| SettingsModal::new(&config, cx));
         let subscription = cx.subscribe_in(&modal, window, |this, _, event, window, cx| match event {
@@ -668,11 +681,51 @@ impl Workspace {
             }
             SettingsEvent::Closed => this.close_settings(window, cx),
             SettingsEvent::OpenJson => this.open_settings_file(),
+            SettingsEvent::Run(profile) => this.run_from_settings((**profile).clone(), window, cx),
         });
+        self.show_settings(modal, subscription, window, cx);
+    }
+
+    fn show_settings(
+        &mut self,
+        modal: Entity<SettingsModal>,
+        subscription: Subscription,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         window.focus(&modal.focus_handle(cx), cx);
         self.begin_modal();
         self.settings = Some((modal, subscription));
         cx.notify();
+    }
+
+    fn run_from_settings(&mut self, profile: Profile, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((modal, subscription)) = self.settings.take() else { return };
+        self.exit_modal(ExitingModal::Settings(modal.clone()), window, cx);
+        self.open_profile(profile, window, cx);
+        let pane = self.tabs[self.active].active.clone();
+        self.parked_settings = Some(ParkedSettings { modal, subscription, pane });
+    }
+
+    fn resume_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(parked) = &self.parked_settings else { return };
+        if self.tabs.iter().any(|t| t.root.contains(&parked.pane)) {
+            return;
+        }
+        self.restore_settings(window, cx);
+    }
+
+    fn restore_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(ParkedSettings { modal, subscription, pane }) = self.parked_settings.take() else {
+            return false;
+        };
+        let (name, success) = {
+            let view = pane.read(cx);
+            (view.profile.name.clone(), view.succeeded())
+        };
+        modal.update(cx, |modal, cx| modal.command_finished(&name, success, cx));
+        self.show_settings(modal, subscription, window, cx);
+        true
     }
 
     fn apply_config(&mut self, config: Config, cx: &mut Context<Self>) {
@@ -1407,6 +1460,7 @@ mod tests {
                 env: HashMap::new(),
                 kind: ProfileKind::Local { command: Some("cat".into()), args: vec![] },
                 detected: false,
+                remote_command: None,
             })
             .to_vec();
         let config = Config { profiles, ..Config::default() };
@@ -1686,6 +1740,59 @@ mod tests {
         ws.update_in(cx, |ws, window, cx| ws.close_settings(window, cx));
         cx.simulate_keystrokes("ctrl-shift-t");
         assert_eq!(names(&ws, cx).len(), 2);
+    }
+
+    #[gpui::test]
+    fn settings_come_back_after_key_command(cx: &mut TestAppContext) {
+        let (ws, cx) = open(cx);
+        let command = ws.read_with(cx, |ws, _| ws.config.profiles[1].clone());
+        let modal = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            ws.read_with(cx, |ws, _| ws.settings.as_ref().map(|(m, _)| m.clone()))
+        };
+        cx.simulate_keystrokes("ctrl-,");
+        let first = modal(&ws, cx).unwrap();
+        first.update(cx, |_, cx| cx.emit(SettingsEvent::Run(Box::new(command.clone()))));
+        cx.run_until_parked();
+        assert!(modal(&ws, cx).is_none());
+        assert_eq!(names(&ws, cx), ["a", "b"]);
+        cx.simulate_keystrokes("ctrl-shift-w");
+        assert_eq!(names(&ws, cx), ["a"]);
+        assert_eq!(modal(&ws, cx).as_ref(), Some(&first));
+
+        first.update(cx, |_, cx| cx.emit(SettingsEvent::Run(Box::new(command))));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-,");
+        assert_eq!(modal(&ws, cx).as_ref(), Some(&first));
+        cx.simulate_keystrokes("escape ctrl-shift-w");
+        assert!(modal(&ws, cx).is_none());
+    }
+
+    #[gpui::test]
+    fn generate_key_end_to_end(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(".ssh");
+        let (ws, cx) = open(cx);
+        cx.simulate_keystrokes("ctrl-,");
+        let modal = ws.read_with(cx, |ws, _| ws.settings.as_ref().unwrap().0.clone());
+        modal.update(cx, |m, cx| m.use_keys_dir(dir.clone(), cx));
+        cx.run_until_parked();
+        assert_eq!(names(&ws, cx).len(), 2);
+        for step in 1..=500 {
+            std::thread::sleep(Duration::from_millis(20));
+            cx.executor().advance_clock(Duration::from_millis(20));
+            cx.run_until_parked();
+            if ws.read_with(cx, |ws, _| ws.settings.is_some()) {
+                break;
+            }
+            if step % 10 == 0 {
+                cx.simulate_keystrokes("enter");
+            }
+        }
+        assert_eq!(names(&ws, cx).len(), 1);
+        let (keys, notice) = modal.read_with(cx, |m, _| m.status());
+        assert_eq!(keys, ["id_ed25519"]);
+        assert_eq!(notice.as_deref(), Some("Gerar chave: id_ed25519: concluído."));
+        assert!(dir.join("id_ed25519").exists());
     }
 
     #[gpui::test]
