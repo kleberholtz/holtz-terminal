@@ -1,0 +1,198 @@
+# Gera os binários para Linux, Windows e macOS e publica um release no GitHub.
+#
+# - Push de uma tag `v*` (ex.: `git tag v0.1.0 && git push origin v0.1.0`):
+#   compila as três plataformas e cria o release com os arquivos anexados.
+#   Tags com hífen (ex.: `v0.2.0-beta.1`) viram pre-release.
+# - "Run workflow" manual (workflow_dispatch): só compila e deixa os pacotes
+#   como artifacts da execução, sem criar release.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  BIN: holtz-terminal
+
+jobs:
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 22.04 em vez de latest: glibc mais antiga = roda em mais distros.
+          - name: linux-x86_64
+            os: ubuntu-22.04
+            targets: x86_64-unknown-linux-gnu
+          - name: windows-x86_64
+            os: windows-latest
+            targets: x86_64-pc-windows-msvc
+          # Um único .app universal (Apple Silicon + Intel).
+          - name: macos-universal
+            os: macos-latest
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.targets }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+
+      - name: Versão
+        id: version
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)-dev.${GITHUB_SHA::7}"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Versão: $version"
+
+      # O GPUI compila os shaders Metal com `xcrun metal`; a partir do Xcode 26
+      # o compilador é um componente separado.
+      - name: Metal toolchain (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          if ! xcrun metal --version >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun metal --version
+
+      - name: Testes
+        if: runner.os == 'Linux'
+        run: cargo test --locked
+
+      # ---------- Linux ----------
+      - name: Build (Linux)
+        if: runner.os == 'Linux'
+        run: cargo build --release --locked --target x86_64-unknown-linux-gnu
+
+      - name: Empacotar (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          name="$BIN-${{ steps.version.outputs.version }}-linux-x86_64"
+          mkdir -p "dist/$name"
+          cp "target/x86_64-unknown-linux-gnu/release/$BIN" "dist/$name/"
+          cp README.md "dist/$name/"
+          cat > "dist/$name/$BIN.desktop" <<EOF
+          [Desktop Entry]
+          Type=Application
+          Name=Holtz Terminal
+          Comment=Terminal com abas para shell local, WSL e SSH
+          Exec=$BIN
+          Icon=utilities-terminal
+          Terminal=false
+          Categories=System;TerminalEmulator;
+          StartupWMClass=$BIN
+          EOF
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          rm -rf "dist/$name"
+
+      # ---------- Windows ----------
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Empacotar (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $name = "$env:BIN-${{ steps.version.outputs.version }}-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
+          Copy-Item "target/x86_64-pc-windows-msvc/release/$env:BIN.exe" "dist/$name/"
+          Copy-Item README.md "dist/$name/"
+          Compress-Archive -Path "dist/$name/*" -DestinationPath "dist/$name.zip"
+          Remove-Item -Recurse -Force "dist/$name"
+
+      # ---------- macOS ----------
+      - name: Build (macOS)
+        if: runner.os == 'macOS'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+
+      - name: Empacotar (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          version="${{ steps.version.outputs.version }}"
+          app="dist/Holtz Terminal.app"
+          mkdir -p "$app/Contents/MacOS"
+          lipo -create -output "$app/Contents/MacOS/$BIN" \
+            "target/aarch64-apple-darwin/release/$BIN" \
+            "target/x86_64-apple-darwin/release/$BIN"
+          cat > "$app/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>Holtz Terminal</string>
+            <key>CFBundleDisplayName</key><string>Holtz Terminal</string>
+            <key>CFBundleIdentifier</key><string>io.github.holtz-terminal</string>
+            <key>CFBundleExecutable</key><string>$BIN</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${version%%-*}</string>
+            <key>CFBundleVersion</key><string>$version</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+          # Assinatura ad-hoc: sem ela o binário universal não abre no Apple Silicon.
+          codesign --force --deep --sign - "$app"
+          ditto -c -k --keepParent "$app" "dist/$BIN-$version-macos-universal.zip"
+          rm -rf "$app"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publicar release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+
+      - name: Criar release e anexar arquivos
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          prerelease=""
+          [[ "$TAG" == *-* ]] && prerelease="--prerelease"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "Holtz Terminal $TAG" --generate-notes $prerelease
+          fi
+          # --clobber permite reexecutar o workflow na mesma tag.
+          gh release upload "$TAG" dist/* --clobber
